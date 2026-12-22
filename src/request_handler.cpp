@@ -35,7 +35,7 @@ Response handle_404(const Request& req){
 
   return Response{
       "HTTP/1.1",
-      400,
+      404,
       "Not Found",
       {
           {"Content-Type", {"text/plain"}},
