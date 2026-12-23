@@ -1,5 +1,12 @@
+#include "../include/auto_tls.hpp"
+#include "../include/config.hpp"
+#include "../include/file_server.hpp"
 #include "../include/http_utils.hpp"
+#include "../include/proxy.hpp"
+#include "../include/request_handler.hpp"
 #include "../include/route_handler.hpp"
+#include "../include/tls.hpp"
+
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
@@ -10,92 +17,331 @@
 #include <iostream>
 #include <poll.h>
 #include <string>
+#include <sys/wait.h>
 #include <unordered_map>
-#include <vector>
 #include <unistd.h>
+#include <vector>
 
 namespace fs = std::filesystem;
 
 static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_reload = 0;
+static volatile sig_atomic_t g_child_exited = 0;
 
 static void handle_shutdown_signal(int /*sig*/) {
     g_running = 0;
 }
 
+static void handle_reload_signal(int /*sig*/) {
+    g_reload = 1;
+}
+
+static void handle_sigchld(int /*sig*/) {
+    g_child_exited = 1;
+}
+
 static void print_usage(const char* prog_name) {
     std::cout << "Usage: " << prog_name << " [options] [directory]\n"
               << "Options:\n"
-              << "  -d, --dir <path>    Directory to serve static files from (default: public)\n"
-              << "  -p, --port <port>   Port to listen on (default: 8080)\n"
-              << "  -b, --bind <addr>   IPv4 address to bind to (default: 0.0.0.0)\n"
-              << "      --host <addr>   Alias for --bind\n"
-              << "  -h, --help          Show this help message\n";
+              << "  -c, --config <path>      Path to Naefile (auto-loads ./Naefile if present)\n"
+              << "  -d, --dir <path>         Directory to serve static files from (default: public)\n"
+              << "  -p, --port <port>        HTTP port (default: 80 as root with Naefile, else 8080)\n"
+              << "      --https-port <port>  HTTPS port (default: 443 as root with Naefile, else 8443)\n"
+              << "  -b, --bind <addr>        IPv4 address to bind to (default: 0.0.0.0)\n"
+              << "      --host <addr>        Alias for --bind\n"
+              << "      --email <addr>       Email for automatic Let's Encrypt certbot registration\n"
+              << "      --acme-dir <path>    ACME webroot directory (default: /var/www/acme)\n"
+              << "      --cert-dir <path>    Certificate directory (default: /etc/letsencrypt/live)\n"
+              << "      --no-auto-tls        Disable automatic certbot certificate provisioning\n"
+              << "      --no-redirect        Disable HTTP -> HTTPS 301 redirect when TLS is active\n"
+              << "      --print-systemd      Print a systemd unit using CAP_NET_BIND_SERVICE\n"
+              << "  -h, --help               Show this help message\n";
 }
 
 static bool parse_port(const std::string& value, int& port_out) {
-    if (value.empty()) {
-        return false;
-    }
+    if (value.empty()) return false;
     for (char c : value) {
-        if (c < '0' || c > '9') {
-            return false;
-        }
+        if (c < '0' || c > '9') return false;
     }
     try {
-        int port = std::stoi(value);
-        if (port < 1 || port > 65535) {
-            return false;
-        }
-        port_out = port;
+        int p = std::stoi(value);
+        if (p < 1 || p > 65535) return false;
+        port_out = p;
         return true;
     } catch (...) {
         return false;
     }
 }
 
-static void close_client(int sd,
-                         std::vector<pollfd>& poll_fds,
-                         std::vector<int>& client_sockets,
-                         std::unordered_map<int, std::string>& send_buffers,
-                         size_t& poll_index) {
-    close(sd);
-    send_buffers.erase(sd);
-    poll_fds.erase(poll_fds.begin() + static_cast<long>(poll_index));
-    client_sockets.erase(std::remove(client_sockets.begin(), client_sockets.end(), sd), client_sockets.end());
-    --poll_index;
+static int create_listener(const std::string& bind_addr, int port) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<uint16_t>(port));
+    if (bind_addr == "0.0.0.0") {
+        address.sin_addr.s_addr = INADDR_ANY;
+    } else if (inet_pton(AF_INET, bind_addr.c_str(), &address.sin_addr) != 1) {
+        std::cerr << "Error: Invalid IPv4 bind address '" << bind_addr << "'.\n";
+        return -1;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == -1) {
+        std::cerr << "Failed to create socket: " << strerror(errno) << std::endl;
+        return -1;
+    }
+
+    int reuse = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == -1) {
+        std::cerr << "Error setting SO_REUSEADDR: " << strerror(errno) << std::endl;
+        close(fd);
+        return -1;
+    }
+
+    if (bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == -1) {
+        std::cerr << "Failed to bind to " << bind_addr << ":" << port << ": " << strerror(errno) << std::endl;
+        close(fd);
+        return -1;
+    }
+
+    if (listen(fd, 64) == -1) {
+        std::cerr << "Error listening on " << bind_addr << ":" << port << ": " << strerror(errno) << std::endl;
+        close(fd);
+        return -1;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        perror("fcntl failed");
+        close(fd);
+        return -1;
+    }
+
+    return fd;
 }
 
-static bool flush_send_buffer(int sd, std::string& out_buf) {
-    while (!out_buf.empty()) {
-        ssize_t sent = send(sd, out_buf.data(), out_buf.size(), MSG_NOSIGNAL);
-        if (sent > 0) {
-            out_buf.erase(0, static_cast<size_t>(sent));
-        } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            return true; // Retry when POLLOUT fires
-        } else if (sent < 0 && errno == EINTR) {
-            continue;
+static Response make_simple_response(int status, const std::string& reason, const std::string& body) {
+    return Response{
+        "HTTP/1.1",
+        status,
+        reason,
+        {
+            {"Content-Type", {"text/plain; charset=utf-8"}},
+            {"Content-Length", {std::to_string(body.size())}},
+            {"Connection", {"close"}}
+        },
+        body
+    };
+}
+
+static Response make_redirect_response(const std::string& location) {
+    std::string body = "Moved Permanently";
+    return Response{
+        "HTTP/1.1",
+        301,
+        "Moved Permanently",
+        {
+            {"Location", {location}},
+            {"Content-Type", {"text/plain; charset=utf-8"}},
+            {"Content-Length", {std::to_string(body.size())}},
+            {"Connection", {"close"}}
+        },
+        body
+    };
+}
+
+struct Connection {
+    int fd = -1;
+    bool is_https = false;
+    bool is_upstream = false;
+    int peer_fd = -1;
+    std::string client_ip;
+    SSL* ssl = nullptr;
+    bool tls_handshake_done = true;
+    bool close_after_flush = false;
+    bool request_dispatched = false;
+    bool upstream_responded = false;
+    std::string read_buf;
+    std::string write_buf;
+};
+
+static void destroy_connection_ssl(Connection& conn) {
+    if (conn.ssl) {
+        SSL_shutdown(conn.ssl);
+        SSL_free(conn.ssl);
+        conn.ssl = nullptr;
+    }
+}
+
+static short desired_events(const Connection& conn) {
+    if (!conn.tls_handshake_done) {
+        return POLLIN; // Updated dynamically on WANT_READ / WANT_WRITE
+    }
+    short ev = POLLIN;
+    if (!conn.write_buf.empty()) {
+        ev |= POLLOUT;
+    }
+    return ev;
+}
+
+static void queue_response(Connection& conn, const Response& resp) {
+    conn.write_buf.append(resp.to_string());
+    conn.close_after_flush = true;
+}
+
+// Returns: 1 = wrote/progress, 0 = want retry, -1 = fatal error
+static int flush_conn_write(Connection& conn, short& events_out) {
+    while (!conn.write_buf.empty()) {
+        if (conn.ssl) {
+            int n = SSL_write(conn.ssl, conn.write_buf.data(), static_cast<int>(conn.write_buf.size()));
+            if (n > 0) {
+                conn.write_buf.erase(0, static_cast<size_t>(n));
+            } else {
+                int err = SSL_get_error(conn.ssl, n);
+                if (err == SSL_ERROR_WANT_WRITE) {
+                    events_out = static_cast<short>(POLLIN | POLLOUT);
+                    return 0;
+                } else if (err == SSL_ERROR_WANT_READ) {
+                    events_out = POLLIN;
+                    return 0;
+                }
+                return -1;
+            }
         } else {
-            return false; // Fatal send error
+            ssize_t sent = send(conn.fd, conn.write_buf.data(), conn.write_buf.size(), MSG_NOSIGNAL);
+            if (sent > 0) {
+                conn.write_buf.erase(0, static_cast<size_t>(sent));
+            } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                events_out = static_cast<short>(POLLIN | POLLOUT);
+                return 0;
+            } else if (sent < 0 && errno == EINTR) {
+                continue;
+            } else {
+                return -1;
+            }
         }
     }
+    events_out = POLLIN;
+    return 1;
+}
+
+static void close_single_fd(int fd,
+                            std::unordered_map<int, Connection>& conns,
+                            std::vector<pollfd>& poll_fds) {
+    auto it = conns.find(fd);
+    if (it != conns.end()) {
+        destroy_connection_ssl(it->second);
+        conns.erase(it);
+    }
+    close(fd);
+    poll_fds.erase(std::remove_if(poll_fds.begin(), poll_fds.end(),
+                                  [fd](const pollfd& p) { return p.fd == fd; }),
+                   poll_fds.end());
+}
+
+static void close_with_peer(int fd,
+                            std::unordered_map<int, Connection>& conns,
+                            std::vector<pollfd>& poll_fds,
+                            bool also_close_peer) {
+    int peer = -1;
+    auto it = conns.find(fd);
+    if (it != conns.end()) {
+        peer = it->second.peer_fd;
+        if (peer >= 0) {
+            auto pit = conns.find(peer);
+            if (pit != conns.end()) {
+                pit->second.peer_fd = -1;
+            }
+        }
+    }
+    close_single_fd(fd, conns, poll_fds);
+    if (also_close_peer && peer >= 0) {
+        close_single_fd(peer, conns, poll_fds);
+    }
+}
+
+static void set_poll_events(std::vector<pollfd>& poll_fds, int fd, short events) {
+    for (auto& p : poll_fds) {
+        if (p.fd == fd) {
+            p.events = events;
+            return;
+        }
+    }
+}
+
+static bool build_single_static_config(const std::string& dir, Config& out_cfg, std::string& err) {
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || ec) {
+        err = "Directory '" + dir + "' does not exist.";
+        return false;
+    }
+    if (!fs::is_directory(dir, ec) || ec) {
+        err = "'" + dir + "' is not a directory.";
+        return false;
+    }
+    std::string canonical = fs::canonical(dir, ec).string();
+    if (ec) {
+        err = "Failed to resolve directory '" + dir + "': " + ec.message();
+        return false;
+    }
+    out_cfg.sites.clear();
+    SiteRule rule;
+    rule.host = "*";
+    rule.type = SiteRule::Type::Static;
+    rule.target = canonical;
+    out_cfg.sites.push_back(std::move(rule));
     return true;
+}
+
+static void print_loaded_config(const Config& cfg) {
+    for (const auto& site : cfg.sites) {
+        std::cout << "  " << site.host << " -> ";
+        if (site.type == SiteRule::Type::Static) {
+            std::cout << site.target;
+        } else {
+            std::cout << "http://" << site.target << ":" << site.proxy_port;
+        }
+        if (site.has_tls()) {
+            std::cout << " [TLS]";
+        }
+        std::cout << std::endl;
+    }
 }
 
 int main(int argc, char* argv[]) {
     std::string root_dir = "public";
+    std::string config_path;
     std::string bind_addr = "0.0.0.0";
-    int port = 8080;
+    std::string acme_dir;
+    AutoTlsOptions auto_tls;
+    int http_port = 8080;
+    int https_port = 8443;
+    bool http_port_set = false;
+    bool https_port_set = false;
     bool dir_set = false;
+    bool config_set = false;
+    bool redirect_http_to_https = true;
+    bool do_print_systemd = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
+        } else if (arg == "--print-systemd") {
+            do_print_systemd = true;
+        } else if (arg == "-c" || arg == "--config") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: " << arg << " requires a file path.\n";
+                return 1;
+            }
+            config_path = argv[++i];
+            config_set = true;
+        } else if (arg.rfind("--config=", 0) == 0) {
+            config_path = arg.substr(9);
+            config_set = true;
         } else if (arg == "-d" || arg == "--dir") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: " << arg << " requires a directory path.\n";
-                print_usage(argv[0]);
                 return 1;
             }
             root_dir = argv[++i];
@@ -104,26 +350,36 @@ int main(int argc, char* argv[]) {
             root_dir = arg.substr(6);
             if (root_dir.empty()) {
                 std::cerr << "Error: --dir requires a non-empty directory path.\n";
-                print_usage(argv[0]);
                 return 1;
             }
             dir_set = true;
         } else if (arg == "-p" || arg == "--port") {
-            if (i + 1 >= argc || !parse_port(argv[++i], port)) {
+            if (i + 1 >= argc || !parse_port(argv[++i], http_port)) {
                 std::cerr << "Error: " << arg << " requires a valid port number (1-65535).\n";
-                print_usage(argv[0]);
                 return 1;
             }
+            http_port_set = true;
         } else if (arg.rfind("--port=", 0) == 0) {
-            if (!parse_port(arg.substr(7), port)) {
+            if (!parse_port(arg.substr(7), http_port)) {
                 std::cerr << "Error: --port requires a valid port number (1-65535).\n";
-                print_usage(argv[0]);
                 return 1;
             }
+            http_port_set = true;
+        } else if (arg == "--https-port") {
+            if (i + 1 >= argc || !parse_port(argv[++i], https_port)) {
+                std::cerr << "Error: --https-port requires a valid port number (1-65535).\n";
+                return 1;
+            }
+            https_port_set = true;
+        } else if (arg.rfind("--https-port=", 0) == 0) {
+            if (!parse_port(arg.substr(13), https_port)) {
+                std::cerr << "Error: --https-port requires a valid port number (1-65535).\n";
+                return 1;
+            }
+            https_port_set = true;
         } else if (arg == "-b" || arg == "--bind" || arg == "--host") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: " << arg << " requires an IPv4 address.\n";
-                print_usage(argv[0]);
                 return 1;
             }
             bind_addr = argv[++i];
@@ -131,6 +387,36 @@ int main(int argc, char* argv[]) {
             bind_addr = arg.substr(7);
         } else if (arg.rfind("--host=", 0) == 0) {
             bind_addr = arg.substr(7);
+        } else if (arg == "--email") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --email requires an email address.\n";
+                return 1;
+            }
+            auto_tls.email = argv[++i];
+        } else if (arg.rfind("--email=", 0) == 0) {
+            auto_tls.email = arg.substr(8);
+        } else if (arg == "--acme-dir") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --acme-dir requires a directory path.\n";
+                return 1;
+            }
+            acme_dir = argv[++i];
+            auto_tls.acme_dir = acme_dir;
+        } else if (arg.rfind("--acme-dir=", 0) == 0) {
+            acme_dir = arg.substr(11);
+            auto_tls.acme_dir = acme_dir;
+        } else if (arg == "--cert-dir") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --cert-dir requires a directory path.\n";
+                return 1;
+            }
+            auto_tls.cert_dir = argv[++i];
+        } else if (arg.rfind("--cert-dir=", 0) == 0) {
+            auto_tls.cert_dir = arg.substr(11);
+        } else if (arg == "--no-auto-tls") {
+            auto_tls.enabled = false;
+        } else if (arg == "--no-redirect") {
+            redirect_http_to_https = false;
         } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "Error: Unknown option '" << arg << "'.\n";
             print_usage(argv[0]);
@@ -145,33 +431,71 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    std::error_code ec;
-    if (!fs::exists(root_dir, ec) || ec) {
-        std::cerr << "Error: Directory '" << root_dir << "' does not exist.\n";
-        return 1;
-    }
-    if (!fs::is_directory(root_dir, ec) || ec) {
-        std::cerr << "Error: '" << root_dir << "' is not a directory.\n";
-        return 1;
-    }
-    root_dir = fs::canonical(root_dir, ec).string();
-    if (ec) {
-        std::cerr << "Error: Failed to resolve directory '" << root_dir << "': " << ec.message() << "\n";
-        return 1;
+    if (do_print_systemd) {
+        std::error_code ec;
+        std::string bin = fs::weakly_canonical(argv[0], ec).string();
+        std::string cfg = config_set ? fs::weakly_canonical(config_path, ec).string() : "/etc/nae/Naefile";
+        print_systemd_unit(bin, cfg, auto_tls.acme_dir, auto_tls.email);
+        return 0;
     }
 
-    // Validate bind address early
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<uint16_t>(port));
-    if (bind_addr == "0.0.0.0") {
-        address.sin_addr.s_addr = INADDR_ANY;
-    } else if (inet_pton(AF_INET, bind_addr.c_str(), &address.sin_addr) != 1) {
-        std::cerr << "Error: Invalid IPv4 bind address '" << bind_addr << "'.\n";
-        return 1;
+    // Auto-detect ./Naefile if neither -c nor -d was specified
+    if (!config_set && !dir_set) {
+        std::error_code ec;
+        if (fs::exists("Naefile", ec) && !ec && fs::is_regular_file("Naefile", ec) && !ec) {
+            config_path = "Naefile";
+            config_set = true;
+        }
     }
 
-    // Ignore SIGPIPE and install graceful shutdown handlers (no SA_RESTART so poll wakes up)
+    // Smart defaults: when running as root with a Naefile, default to standard 80/443
+    if (config_set && geteuid() == 0) {
+        if (!http_port_set) http_port = 80;
+        if (!https_port_set) https_port = 443;
+    }
+
+    Config config;
+    std::string err;
+    if (config_set) {
+        if (!load_config(config_path, config, err)) {
+            std::cerr << "Config error: " << err << std::endl;
+            return 1;
+        }
+    } else {
+        if (!build_single_static_config(root_dir, config, err)) {
+            std::cerr << "Error: " << err << std::endl;
+            return 1;
+        }
+    }
+
+    // Auto-discover existing certs and detect any public domains needing certbot
+    std::vector<std::string> missing_domains;
+    if (config_set && auto_tls.enabled) {
+        missing_domains = discover_existing_certs(config, auto_tls.cert_dir);
+        if (!missing_domains.empty() && acme_dir.empty()) {
+            acme_dir = auto_tls.acme_dir;
+        }
+    }
+
+    if (!acme_dir.empty()) {
+        if (!ensure_acme_dir(acme_dir, err)) {
+            std::cerr << "Error: " << err << std::endl;
+            return 1;
+        }
+        std::error_code ec;
+        acme_dir = fs::canonical(acme_dir, ec).string();
+        auto_tls.acme_dir = acme_dir;
+    }
+
+    TlsManager tls;
+    if (config.has_any_tls()) {
+        if (!tls.load(config, err)) {
+            std::cerr << "TLS error: " << err << std::endl;
+            return 1;
+        }
+    }
+
+    // Signals
     std::signal(SIGPIPE, SIG_IGN);
     struct sigaction sa{};
     sa.sa_handler = handle_shutdown_signal;
@@ -180,52 +504,112 @@ int main(int argc, char* argv[]) {
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
 
+    struct sigaction sa_hup{};
+    sa_hup.sa_handler = handle_reload_signal;
+    sigemptyset(&sa_hup.sa_mask);
+    sa_hup.sa_flags = 0;
+    sigaction(SIGHUP, &sa_hup, nullptr);
+
+    struct sigaction sa_chld{};
+    sa_chld.sa_handler = handle_sigchld;
+    sigemptyset(&sa_chld.sa_mask);
+    sa_chld.sa_flags = 0;
+    sigaction(SIGCHLD, &sa_chld, nullptr);
+
+    int http_fd = create_listener(bind_addr, http_port);
+    if (http_fd < 0) {
+        return 1;
+    }
+
+    int https_fd = -1;
+    if (tls.enabled()) {
+        https_fd = create_listener(bind_addr, https_port);
+        if (https_fd < 0) {
+            close(http_fd);
+            return 1;
+        }
+    }
+
+    std::cout << "Listening on http://" << bind_addr << ":" << http_port;
+    if (https_fd >= 0) {
+        std::cout << " and https://" << bind_addr << ":" << https_port;
+    }
+    std::cout << std::endl;
+    print_loaded_config(config);
+
+    // Kick off non-blocking certbot for any public domains without certs yet
+    pid_t certbot_pid = -1;
+    if (config_set && auto_tls.enabled && !missing_domains.empty()) {
+        std::cout << "Auto-TLS: requesting certificate(s) via certbot for:";
+        for (const auto& d : missing_domains) {
+            std::cout << " " << d;
+        }
+        std::cout << std::endl;
+        certbot_pid = spawn_certbot(missing_domains, auto_tls, err);
+        if (certbot_pid < 0) {
+            std::cerr << "Auto-TLS: " << err << std::endl;
+        }
+    }
+
     std::vector<pollfd> poll_fds;
-    std::vector<int> client_sockets;
-    std::unordered_map<int, std::string> send_buffers;
+    std::unordered_map<int, Connection> conns;
 
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd == -1) {
-        std::cerr << "Failed to create socket: " << strerror(errno) << std::endl;
-        return 1;
+    poll_fds.push_back(pollfd{http_fd, POLLIN, 0});
+    if (https_fd >= 0) {
+        poll_fds.push_back(pollfd{https_fd, POLLIN, 0});
     }
 
-    int reuse = 1;
-    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == -1) {
-        std::cerr << "Error setting SO_REUSEADDR: " << strerror(errno) << std::endl;
-        close(server_fd);
-        return 1;
-    }
-
-    if (bind(server_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == -1) {
-        std::cerr << "Failed to bind to " << bind_addr << ":" << port << ": " << strerror(errno) << std::endl;
-        close(server_fd);
-        return 1;
-    }
-
-    if (listen(server_fd, 10) == -1) {
-        std::cerr << "Error listening for connections: " << strerror(errno) << std::endl;
-        close(server_fd);
-        return 1;
-    }
-
-    int flags = fcntl(server_fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(server_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        perror("fcntl failed");
-        close(server_fd);
-        return 1;
-    }
-
-    std::cout << "Serving '" << root_dir << "' on http://" << bind_addr << ":" << port << std::endl;
-
-    pollfd server_poll_fd{};
-    server_poll_fd.fd = server_fd;
-    server_poll_fd.events = POLLIN;
-    poll_fds.push_back(server_poll_fd);
-
-    char buffer[4096];
+    char read_chunk[8192];
+    const size_t MAX_HEADER_BYTES = 65536;
 
     while (g_running) {
+        if (g_child_exited) {
+            g_child_exited = 0;
+            if (certbot_pid > 0) {
+                int status = 0;
+                pid_t done = waitpid(certbot_pid, &status, WNOHANG);
+                if (done == certbot_pid) {
+                    certbot_pid = -1;
+                    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                        std::cout << "Auto-TLS: certbot finished successfully, reloading certificates..." << std::endl;
+                        g_reload = 1;
+                    } else {
+                        std::cerr << "Auto-TLS: certbot exited with status "
+                                  << (WIFEXITED(status) ? WEXITSTATUS(status) : -1) << std::endl;
+                    }
+                }
+            }
+        }
+
+        if (g_reload) {
+            g_reload = 0;
+            if (config_set) {
+                Config new_cfg;
+                std::string reload_err;
+                if (!load_config(config_path, new_cfg, reload_err)) {
+                    std::cerr << "Reload failed (keeping existing config): " << reload_err << std::endl;
+                } else {
+                    if (auto_tls.enabled) {
+                        discover_existing_certs(new_cfg, auto_tls.cert_dir);
+                    }
+                    if (new_cfg.has_any_tls() && !tls.load(new_cfg, reload_err)) {
+                        std::cerr << "TLS reload failed (keeping existing config): " << reload_err << std::endl;
+                    } else {
+                        config = std::move(new_cfg);
+                        std::cout << "Reloaded config from '" << config_path << "'" << std::endl;
+                        print_loaded_config(config);
+                        if (tls.enabled() && https_fd < 0) {
+                            https_fd = create_listener(bind_addr, https_port);
+                            if (https_fd >= 0) {
+                                poll_fds.push_back(pollfd{https_fd, POLLIN, 0});
+                                std::cout << "Started HTTPS listener on " << bind_addr << ":" << https_port << std::endl;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         int activity = poll(poll_fds.data(), poll_fds.size(), -1);
         if (activity < 0) {
             if (errno == EINTR) {
@@ -235,104 +619,364 @@ int main(int argc, char* argv[]) {
             break;
         }
 
-        // Incoming connection on the server socket
-        if (poll_fds[0].revents & POLLIN) {
-            while (true) {
-                sockaddr_in client_addr{};
-                socklen_t client_addrlen = sizeof(client_addr);
-                int new_socket = accept(server_fd, reinterpret_cast<sockaddr*>(&client_addr), &client_addrlen);
-                if (new_socket < 0) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                        break;
-                    }
-                    perror("accept failed");
-                    break;
-                }
+        // Snapshot active fds so mutations during dispatch don't invalidate iteration
+        std::vector<pollfd> snapshot = poll_fds;
 
-                int client_flags = fcntl(new_socket, F_GETFL, 0);
-                if (client_flags < 0 || fcntl(new_socket, F_SETFL, client_flags | O_NONBLOCK) < 0) {
-                    perror("fcntl failed");
-                    close(new_socket);
-                    continue;
-                }
-
-                pollfd new_poll_fd{};
-                new_poll_fd.fd = new_socket;
-                new_poll_fd.events = POLLIN;
-                poll_fds.push_back(new_poll_fd);
-                client_sockets.push_back(new_socket);
-            }
-        }
-
-        // Check for activity on client sockets
-        for (size_t i = 1; i < poll_fds.size(); ++i) {
-            int sd = poll_fds[i].fd;
-            short revents = poll_fds[i].revents;
-
-            if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                close_client(sd, poll_fds, client_sockets, send_buffers, i);
+        for (const auto& pfd : snapshot) {
+            if (pfd.revents == 0) {
                 continue;
             }
 
-            if (revents & POLLOUT) {
-                auto it = send_buffers.find(sd);
-                if (it != send_buffers.end()) {
-                    if (!flush_send_buffer(sd, it->second)) {
-                        close_client(sd, poll_fds, client_sockets, send_buffers, i);
+            int fd = pfd.fd;
+            short revents = pfd.revents;
+
+            // Accept on listening sockets
+            if (fd == http_fd || fd == https_fd) {
+                bool is_https_listener = (fd == https_fd);
+                while (true) {
+                    sockaddr_in client_addr{};
+                    socklen_t client_len = sizeof(client_addr);
+                    int client_fd = accept(fd, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
+                    if (client_fd < 0) {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            break;
+                        }
+                        perror("accept failed");
+                        break;
+                    }
+
+                    int cflags = fcntl(client_fd, F_GETFL, 0);
+                    if (cflags < 0 || fcntl(client_fd, F_SETFL, cflags | O_NONBLOCK) < 0) {
+                        close(client_fd);
                         continue;
                     }
-                    if (it->second.empty()) {
-                        send_buffers.erase(it);
-                        poll_fds[i].events &= static_cast<short>(~POLLOUT);
+
+                    char ip_buf[INET_ADDRSTRLEN] = {0};
+                    inet_ntop(AF_INET, &client_addr.sin_addr, ip_buf, sizeof(ip_buf));
+
+                    Connection conn;
+                    conn.fd = client_fd;
+                    conn.is_https = is_https_listener;
+                    conn.client_ip = ip_buf;
+
+                    if (is_https_listener) {
+                        conn.ssl = tls.create_ssl(client_fd);
+                        if (!conn.ssl) {
+                            close(client_fd);
+                            continue;
+                        }
+                        conn.tls_handshake_done = false;
                     }
+
+                    conns.emplace(client_fd, std::move(conn));
+                    poll_fds.push_back(pollfd{client_fd, POLLIN, 0});
+                }
+                continue;
+            }
+
+            auto it = conns.find(fd);
+            if (it == conns.end()) {
+                continue;
+            }
+            Connection& conn = it->second;
+
+            // Fatal socket error
+            if (revents & (POLLERR | POLLNVAL)) {
+                if (conn.is_upstream && conn.peer_fd >= 0) {
+                    auto cit = conns.find(conn.peer_fd);
+                    if (cit != conns.end()) {
+                        cit->second.peer_fd = -1;
+                        if (cit->second.write_buf.empty() && !cit->second.upstream_responded) {
+                            queue_response(cit->second, make_simple_response(502, "Bad Gateway", "Bad Gateway"));
+                            set_poll_events(poll_fds, cit->first, desired_events(cit->second));
+                        } else {
+                            cit->second.close_after_flush = true;
+                        }
+                    }
+                    close_single_fd(fd, conns, poll_fds);
                 } else {
-                    poll_fds[i].events &= static_cast<short>(~POLLOUT);
+                    close_with_peer(fd, conns, poll_fds, true);
+                }
+                continue;
+            }
+
+            // Drive non-blocking TLS handshake
+            if (!conn.tls_handshake_done && conn.ssl) {
+                int rc = SSL_accept(conn.ssl);
+                if (rc == 1) {
+                    conn.tls_handshake_done = true;
+                    set_poll_events(poll_fds, fd, desired_events(conn));
+                } else {
+                    int ssl_err = SSL_get_error(conn.ssl, rc);
+                    if (ssl_err == SSL_ERROR_WANT_READ) {
+                        set_poll_events(poll_fds, fd, POLLIN);
+                    } else if (ssl_err == SSL_ERROR_WANT_WRITE) {
+                        set_poll_events(poll_fds, fd, POLLOUT);
+                    } else {
+                        close_with_peer(fd, conns, poll_fds, true);
+                    }
+                }
+                continue;
+            }
+
+            // Flush pending writes
+            if (revents & POLLOUT) {
+                short new_ev = POLLIN;
+                int wrc = flush_conn_write(conn, new_ev);
+                if (wrc < 0) {
+                    if (conn.is_upstream && conn.peer_fd >= 0) {
+                        auto cit = conns.find(conn.peer_fd);
+                        if (cit != conns.end()) {
+                            cit->second.peer_fd = -1;
+                            queue_response(cit->second, make_simple_response(502, "Bad Gateway", "Bad Gateway"));
+                            set_poll_events(poll_fds, cit->first, desired_events(cit->second));
+                        }
+                        close_single_fd(fd, conns, poll_fds);
+                    } else {
+                        close_with_peer(fd, conns, poll_fds, true);
+                    }
+                    continue;
+                }
+                set_poll_events(poll_fds, fd, new_ev);
+                if (conn.write_buf.empty() && conn.close_after_flush) {
+                    close_with_peer(fd, conns, poll_fds, !conn.is_upstream);
+                    continue;
                 }
             }
 
-            if (revents & POLLIN) {
-                ssize_t bytes_received = read(sd, buffer, sizeof(buffer) - 1);
-                if (bytes_received < 0) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            // Handle readable data (or HUP with remaining data to drain)
+            if (revents & (POLLIN | POLLHUP)) {
+                ssize_t n = 0;
+                if (conn.ssl) {
+                    int r = SSL_read(conn.ssl, read_chunk, static_cast<int>(sizeof(read_chunk) - 1));
+                    if (r > 0) {
+                        n = r;
+                    } else {
+                        int ssl_err = SSL_get_error(conn.ssl, r);
+                        if (ssl_err == SSL_ERROR_WANT_READ) {
+                            set_poll_events(poll_fds, fd, conn.write_buf.empty() ? POLLIN : static_cast<short>(POLLIN | POLLOUT));
+                            continue;
+                        } else if (ssl_err == SSL_ERROR_WANT_WRITE) {
+                            set_poll_events(poll_fds, fd, static_cast<short>(POLLIN | POLLOUT));
+                            continue;
+                        }
+                        n = 0;
+                    }
+                } else {
+                    n = read(fd, read_chunk, sizeof(read_chunk) - 1);
+                    if (n < 0) {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            continue;
+                        }
+                        n = 0;
+                    }
+                }
+
+                if (n == 0) {
+                    if (conn.is_upstream && conn.peer_fd >= 0) {
+                        int client_fd = conn.peer_fd;
+                        auto cit = conns.find(client_fd);
+                        if (cit != conns.end()) {
+                            cit->second.peer_fd = -1;
+                            if (cit->second.write_buf.empty()) {
+                                close_with_peer(fd, conns, poll_fds, true);
+                            } else {
+                                cit->second.close_after_flush = true;
+                                close_single_fd(fd, conns, poll_fds);
+                            }
+                        } else {
+                            close_single_fd(fd, conns, poll_fds);
+                        }
+                    } else {
+                        close_with_peer(fd, conns, poll_fds, true);
+                    }
+                    continue;
+                }
+
+                // Upstream -> forward directly to client
+                if (conn.is_upstream) {
+                    if (conn.peer_fd >= 0) {
+                        auto cit = conns.find(conn.peer_fd);
+                        if (cit != conns.end()) {
+                            cit->second.upstream_responded = true;
+                            cit->second.write_buf.append(read_chunk, static_cast<size_t>(n));
+                            short cev = POLLIN;
+                            int wrc = flush_conn_write(cit->second, cev);
+                            if (wrc < 0) {
+                                close_with_peer(fd, conns, poll_fds, true);
+                            } else {
+                                set_poll_events(poll_fds, cit->first, cev);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Client -> accumulate request headers until \r\n\r\n
+                conn.read_buf.append(read_chunk, static_cast<size_t>(n));
+                if (conn.read_buf.size() > MAX_HEADER_BYTES && !conn.request_dispatched) {
+                    queue_response(conn, make_simple_response(431, "Request Header Fields Too Large", "Request Header Fields Too Large"));
+                    short cev = POLLIN;
+                    if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
+                        close_with_peer(fd, conns, poll_fds, true);
+                    } else {
+                        set_poll_events(poll_fds, fd, cev);
+                    }
+                    continue;
+                }
+
+                // If already proxying, forward extra request body bytes to upstream
+                if (conn.request_dispatched && conn.peer_fd >= 0) {
+                    auto uit = conns.find(conn.peer_fd);
+                    if (uit != conns.end()) {
+                        uit->second.write_buf.append(conn.read_buf);
+                        conn.read_buf.clear();
+                        short uev = POLLIN;
+                        if (flush_conn_write(uit->second, uev) < 0) {
+                            close_with_peer(fd, conns, poll_fds, true);
+                        } else {
+                            set_poll_events(poll_fds, uit->first, uev);
+                        }
+                    }
+                    continue;
+                }
+
+                if (conn.read_buf.find("\r\n\r\n") == std::string::npos &&
+                    conn.read_buf.find("\n\n") == std::string::npos) {
+                    continue; // Wait for more header bytes
+                }
+
+                conn.request_dispatched = true;
+                Request req = headerParser(conn.read_buf);
+                std::string host_header = get_request_header(req, "host");
+
+                // 1. ACME HTTP-01 challenge (never redirect)
+                if (!acme_dir.empty() && req.path.rfind("/.well-known/acme-challenge/", 0) == 0) {
+                    Response resp = serve_file(req, acme_dir);
+                    std::cout << (conn.is_https ? "HTTPS " : "HTTP ") << req.method << " " << req.path
+                              << " [ACME] -> " << resp.status_code << std::endl;
+                    queue_response(conn, resp);
+                    short cev = POLLIN;
+                    if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
+                        close_with_peer(fd, conns, poll_fds, false);
+                    } else {
+                        set_poll_events(poll_fds, fd, cev);
+                    }
+                    continue;
+                }
+
+                // 2. HTTP -> HTTPS redirect when TLS is active
+                if (!conn.is_https && tls.enabled() && redirect_http_to_https) {
+                    std::string host_only = normalize_host(host_header);
+                    if (host_only.empty()) {
+                        host_only = bind_addr;
+                    }
+                    std::string port_suffix = (https_port == 443) ? "" : (":" + std::to_string(https_port));
+                    std::string location = "https://" + host_only + port_suffix + req.path;
+                    Response resp = make_redirect_response(location);
+                    std::cout << "HTTP " << req.method << " " << host_header << req.path
+                              << " -> 301 " << location << std::endl;
+                    queue_response(conn, resp);
+                    short cev = POLLIN;
+                    if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
+                        close_with_peer(fd, conns, poll_fds, false);
+                    } else {
+                        set_poll_events(poll_fds, fd, cev);
+                    }
+                    continue;
+                }
+
+                // 3. Health endpoint
+                if (req.path == "/health") {
+                    Response resp = handle_health(req);
+                    if (req.method == "HEAD") {
+                        resp.body.clear();
+                    }
+                    resp.headers["Connection"] = {"close"};
+                    queue_response(conn, resp);
+                    short cev = POLLIN;
+                    if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
+                        close_with_peer(fd, conns, poll_fds, false);
+                    } else {
+                        set_poll_events(poll_fds, fd, cev);
+                    }
+                    continue;
+                }
+
+                // 4. Match site rule by Host header
+                const SiteRule* site = match_site(config, host_header);
+                if (!site) {
+                    std::cout << (conn.is_https ? "HTTPS " : "HTTP ") << req.method << " "
+                              << host_header << req.path << " -> 404 (no matching site)" << std::endl;
+                    queue_response(conn, make_simple_response(404, "Not Found", "No site configured for host"));
+                    short cev = POLLIN;
+                    if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
+                        close_with_peer(fd, conns, poll_fds, false);
+                    } else {
+                        set_poll_events(poll_fds, fd, cev);
+                    }
+                    continue;
+                }
+
+                // 5. Reverse proxy rule
+                if (site->type == SiteRule::Type::Proxy) {
+                    int upstream_fd = connect_upstream_nonblocking(*site);
+                    if (upstream_fd < 0) {
+                        std::cout << (conn.is_https ? "HTTPS " : "HTTP ") << req.method << " "
+                                  << host_header << req.path << " -> 502 (upstream connect failed)" << std::endl;
+                        queue_response(conn, make_simple_response(502, "Bad Gateway", "Bad Gateway"));
+                        short cev = POLLIN;
+                        if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
+                            close_with_peer(fd, conns, poll_fds, false);
+                        } else {
+                            set_poll_events(poll_fds, fd, cev);
+                        }
                         continue;
                     }
-                    perror("read failed");
-                    close_client(sd, poll_fds, client_sockets, send_buffers, i);
-                    continue;
-                } else if (bytes_received == 0) {
-                    close_client(sd, poll_fds, client_sockets, send_buffers, i);
-                    continue;
-                }
 
-                buffer[bytes_received] = '\0';
-                Request parsedHeader = headerParser(buffer);
-                Response response = route_handler(parsedHeader, root_dir);
-                std::cout << parsedHeader.method << " " << parsedHeader.path
-                          << " -> " << response.status_code << " " << response.reason << std::endl;
+                    std::cout << (conn.is_https ? "HTTPS " : "HTTP ") << req.method << " "
+                              << host_header << req.path << " -> proxy http://"
+                              << site->target << ":" << site->proxy_port << std::endl;
 
-                std::string response_str = response.to_string();
-                std::string& out_buf = send_buffers[sd];
-                out_buf.append(response_str);
+                    Connection upstream;
+                    upstream.fd = upstream_fd;
+                    upstream.is_upstream = true;
+                    upstream.peer_fd = fd;
+                    upstream.write_buf = build_proxy_request(conn.read_buf, conn.client_ip, conn.is_https);
+                    conn.read_buf.clear();
+                    conn.peer_fd = upstream_fd;
 
-                if (!flush_send_buffer(sd, out_buf)) {
-                    close_client(sd, poll_fds, client_sockets, send_buffers, i);
+                    conns.emplace(upstream_fd, std::move(upstream));
+                    poll_fds.push_back(pollfd{upstream_fd, static_cast<short>(POLLIN | POLLOUT), 0});
                     continue;
                 }
 
-                if (out_buf.empty()) {
-                    send_buffers.erase(sd);
-                    poll_fds[i].events &= static_cast<short>(~POLLOUT);
+                // 6. Static file rule
+                Response resp = route_handler(req, site->target);
+                resp.headers["Connection"] = {"close"};
+                std::cout << (conn.is_https ? "HTTPS " : "HTTP ") << req.method << " "
+                          << host_header << req.path << " -> " << resp.status_code << " " << resp.reason << std::endl;
+
+                queue_response(conn, resp);
+                short cev = POLLIN;
+                if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
+                    close_with_peer(fd, conns, poll_fds, false);
                 } else {
-                    poll_fds[i].events |= POLLOUT;
+                    set_poll_events(poll_fds, fd, cev);
                 }
             }
         }
     }
 
     std::cout << "\nShutting down server..." << std::endl;
-    for (int client_sd : client_sockets) {
-        close(client_sd);
+    for (auto& [fd, conn] : conns) {
+        destroy_connection_ssl(conn);
+        close(fd);
     }
-    close(server_fd);
+    conns.clear();
+    close(http_fd);
+    if (https_fd >= 0) {
+        close(https_fd);
+    }
     return 0;
 }

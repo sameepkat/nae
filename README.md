@@ -1,98 +1,95 @@
-# C++ HTTP Server
+# nae — Simple C++ HTTP/HTTPS Server
 
-A simple, lightweight HTTP/1.1 static file server built from scratch in C++20.
+A lightweight, Caddy-like HTTP/1.1 & HTTPS server built from scratch in C++20 with OpenSSL.
 
-## Description
+## The Magical Flow
 
-This project is a lightweight HTTP/1.1 server implementation in C++ designed for learning network programming and the HTTP protocol. It serves static files from any configured directory with non-blocking I/O using `poll()`.
+1. Point your domain's DNS `A` record(s) to your server's IP.
+2. Create a `Naefile` (one line per domain):
+   ```text
+   yourdomain.com     -> ./frontend/dist
+   api.yourdomain.com -> http://127.0.0.1:3000
+   ```
+3. Run:
+   ```bash
+   sudo ./nae
+   ```
+   *(Pass `--email you@example.com` if you want to register a contact email with Let's Encrypt; otherwise it works without one.)*
+
+That's it. `nae` automatically:
+- Picks up `./Naefile` without needing `-c`.
+- Uses ports **`80` and `443`** automatically when running as root (or `8080`/`8443` when non-root).
+- Creates `/var/www/acme/.well-known/acme-challenge` automatically.
+- Loads existing certs from `/etc/letsencrypt/live/<domain>/` if they exist.
+- Runs `certbot` in the background for any public domain missing a certificate while serving the HTTP-01 challenge live.
+- Hot-reloads the new certificates, opens HTTPS on port `443`, and turns on `301` HTTP → HTTPS redirects.
+
+*(No `setcap`, no manual `mkdir`, no editing `Naefile` to paste `.pem` paths, and no manual `kill -HUP`.)*
+
+### Running Without Root (`systemd`)
+
+Generate a ready-to-use `systemd` service that uses `AmbientCapabilities=CAP_NET_BIND_SERVICE` (no `setcap` on the binary required):
+
+```bash
+./nae -c /etc/nae/Naefile --print-systemd | sudo tee /etc/systemd/system/nae.service
+sudo systemctl enable --now nae
+```
 
 ## Features
 
-*   Handles `GET` and `HEAD` requests (returns `405 Method Not Allowed` for other methods)
-*   Configurable root directory, port, and bind address via CLI flags
-*   Automatic `index.html` resolution and HTML directory listing for subdirectories
-*   Path traversal protection (including after URL percent-decoding)
-*   Query string stripping and URL decoding (e.g., `/app.js?v=1`, `/my%20file.html`)
-*   `Cache-Control` and `ETag` headers with `304 Not Modified` support
-*   Non-blocking I/O with `poll()` and per-client `POLLOUT` write buffering for large files
-*   Graceful shutdown on `SIGINT` and `SIGTERM`
-*   Built-in `/health` JSON endpoint
+*   **One-line `Naefile` config** (`domain -> target`) with zero nested blocks
+*   **Automatic HTTPS via `certbot`** for public domains (with `SIGHUP` deploy hook & auto-discovery)
+*   **Multi-domain routing** via `Host` header (exact match + `*` wildcard fallback)
+*   **Reverse proxy** (`api.mysite.com -> http://127.0.0.1:3000`) with `X-Forwarded-For` / `X-Forwarded-Proto`
+*   **OpenSSL TLS / SNI** (TLS 1.2+) and automatic HTTP → HTTPS `301` redirects
+*   **Hot reload** on `SIGHUP` (reloads `Naefile` & TLS certs without restarting)
+*   **Static file server** with directory listing, `index.html` resolution, URL decoding, path traversal protection, `ETag` / `Cache-Control` / `304`, and MIME types
+*   **Non-blocking I/O** via `poll()` with write buffering for large files
+*   **Graceful shutdown** on `SIGINT` / `SIGTERM`
 
-## Getting Started
+## Manual TLS (Optional)
 
-### Prerequisites
+If you already have your own certificates, specify them inline:
 
-*   A C++ compiler that supports C++20 (e.g., `clang++` or `g++`)
+```text
+blog.mysite.com -> ./blog tls /path/to/fullchain.pem /path/to/privkey.pem
+```
+
+## Zero-Config Static Mode
+
+```bash
+./nae                  # serves ./public on 0.0.0.0:8080 (or loads ./Naefile if present)
+./nae -d ./dist        # serves ./dist on 0.0.0.0:8080
+./nae ./dist -p 3000   # positional directory, port 3000
+```
+
+## Prerequisites & Build
+
+*   C++20 compiler (`clang++` or `g++`)
 *   `make`
+*   OpenSSL development headers (`libssl-dev`)
+*   `certbot` (only required for automatic Let's Encrypt certificates)
 
-### Building and Running
+```bash
+make
+```
 
-1.  **Build the server:**
-    ```bash
-    make
-    ```
-    This creates the `server` executable in the repository root.
-
-2.  **Run the server:**
-    ```bash
-    ./server                       # serves ./public on 0.0.0.0:8080
-    ./server -d ./dist -p 3000     # serves ./dist on 0.0.0.0:3000
-    ./server ./dist -b 127.0.0.1   # positional dir, bound to localhost
-    ```
-
-### CLI Options
+## CLI Options
 
 ```
-Usage: ./server [options] [directory]
+Usage: ./nae [options] [directory]
 Options:
-  -d, --dir <path>    Directory to serve static files from (default: public)
-  -p, --port <port>   Port to listen on (default: 8080)
-  -b, --bind <addr>   IPv4 address to bind to (default: 0.0.0.0)
-      --host <addr>   Alias for --bind
-  -h, --help          Show this help message
+  -c, --config <path>      Path to Naefile (auto-loads ./Naefile if present)
+  -d, --dir <path>         Directory to serve static files from (default: public)
+  -p, --port <port>        HTTP port (default: 80 as root with Naefile, else 8080)
+      --https-port <port>  HTTPS port (default: 443 as root with Naefile, else 8443)
+  -b, --bind <addr>        IPv4 address to bind to (default: 0.0.0.0)
+      --host <addr>        Alias for --bind
+      --email <addr>       Optional contact email for Let's Encrypt certbot registration
+      --acme-dir <path>    ACME webroot directory (default: /var/www/acme)
+      --cert-dir <path>    Certificate directory (default: /etc/letsencrypt/live)
+      --no-auto-tls        Disable automatic certbot certificate provisioning
+      --no-redirect        Disable HTTP -> HTTPS 301 redirect when TLS is active
+      --print-systemd      Print a systemd unit using CAP_NET_BIND_SERVICE
+  -h, --help               Show this help message
 ```
-
-## Usage
-
-Once the server is running:
-
-*   **Root:** `http://localhost:8080/` - Serves `index.html` if present, otherwise a directory listing.
-*   **Health Check:** `http://localhost:8080/health` - Returns `{"health": "ok"}`.
-*   **Static Files:** `http://localhost:8080/styles.css` - Serves files from the configured directory with proper MIME types and caching headers.
-*   **Not Found:** `http://localhost:8080/foo` - Returns `404 Not Found`.
-
-## Project Structure
-
-```
-.
-├── Makefile
-├── include
-│   ├── file_server.hpp
-│   ├── files_util.hpp
-│   ├── http_types.hpp
-│   ├── http_utils.hpp
-│   ├── request_handler.hpp
-│   └── route_handler.hpp
-├── public
-│   ├── index.html
-│   └── styles.css
-├── src
-│   ├── file_server.cpp
-│   ├── http_utils.cpp
-│   ├── request_handler.cpp
-│   ├── route_handler.cpp
-│   └── server.cpp
-└── utils
-    └── files_util.cpp
-```
-
-### Key Files
-
-*   `src/server.cpp`: CLI parsing, socket setup, `poll()` event loop, write buffering, and signal handling.
-*   `src/route_handler.cpp`: Method handling (`GET`/`HEAD`/`405`) and dispatch to `/health` or the static file server.
-*   `src/file_server.cpp`: Query stripping, URL decoding, path traversal guard, directory listing, `ETag`/`Cache-Control`, and file serving.
-*   `src/request_handler.cpp`: Built-in handlers (`/`, `/health`, `404`).
-*   `utils/files_util.cpp`: File existence, binary read, and MIME type detection.
-*   `include/http_types.hpp`: `Request` and `Response` structs.
-*   `public/`: Default static files directory.
-*   `Makefile`: Incremental C++20 build configuration.
