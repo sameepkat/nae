@@ -42,6 +42,33 @@ void TlsManager::clear_maps(SSL_CTX*& def_ctx, std::unordered_map<std::string, S
     }
 }
 
+static const unsigned char kAlpnProtos[] = {
+    2, 'h', '2',
+    8, 'h', 't', 't', 'p', '/', '1', '.', '1'
+};
+
+static int alpn_select_callback(SSL* /*ssl*/,
+                                const unsigned char** out,
+                                unsigned char* outlen,
+                                const unsigned char* in,
+                                unsigned int inlen,
+                                void* /*arg*/) {
+    if (SSL_select_next_proto(const_cast<unsigned char**>(out), outlen,
+                              kAlpnProtos, sizeof(kAlpnProtos),
+                              in, inlen) != OPENSSL_NPN_NEGOTIATED) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    return SSL_TLSEXT_ERR_OK;
+}
+
+bool is_h2_negotiated(SSL* ssl) {
+    if (!ssl) return false;
+    const unsigned char* proto = nullptr;
+    unsigned int len = 0;
+    SSL_get0_alpn_selected(ssl, &proto, &len);
+    return len == 2 && proto && proto[0] == 'h' && proto[1] == '2';
+}
+
 SSL_CTX* TlsManager::build_ctx(const std::string& cert_path, const std::string& key_path, std::string& err) {
     SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) {
@@ -74,6 +101,7 @@ SSL_CTX* TlsManager::build_ctx(const std::string& cert_path, const std::string& 
     }
 
     SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
+    SSL_CTX_set_alpn_select_cb(ctx, alpn_select_callback, nullptr);
     return ctx;
 }
 

@@ -1,11 +1,13 @@
 #include "../include/auto_tls.hpp"
 #include "../include/config.hpp"
 #include "../include/file_server.hpp"
+#include "../include/http2.hpp"
 #include "../include/http_utils.hpp"
 #include "../include/proxy.hpp"
 #include "../include/request_handler.hpp"
 #include "../include/route_handler.hpp"
 #include "../include/tls.hpp"
+#include <memory>
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -171,6 +173,7 @@ struct Connection {
     bool upstream_responded = false;
     std::string read_buf;
     std::string write_buf;
+    std::unique_ptr<Http2Session> h2;
 };
 
 static void destroy_connection_ssl(Connection& conn) {
@@ -717,7 +720,40 @@ int main(int argc, char* argv[]) {
                 int rc = SSL_accept(conn.ssl);
                 if (rc == 1) {
                     conn.tls_handshake_done = true;
-                    set_poll_events(poll_fds, fd, desired_events(conn));
+                    if (is_h2_negotiated(conn.ssl)) {
+                        auto h2_handler = [&config](const Request& req, const std::string& /*ip*/) -> Response {
+                            std::string host_header = get_request_header(req, "host");
+                            if (req.path == "/health") {
+                                Response resp = handle_health(req);
+                                if (req.method == "HEAD") resp.body.clear();
+                                return resp;
+                            }
+                            const SiteRule* site = match_site(config, host_header);
+                            if (!site) {
+                                return make_simple_response(404, "Not Found", "No site configured for host");
+                            }
+                            if (site->type == SiteRule::Type::Proxy) {
+                                return make_simple_response(501, "Not Implemented", "HTTP/2 reverse proxy not yet supported");
+                            }
+                            Response resp = route_handler(req, site->target);
+                            std::cout << "H2 " << req.method << " " << host_header << req.path
+                                      << " -> " << resp.status_code << " " << resp.reason << std::endl;
+                            return resp;
+                        };
+                        conn.h2 = std::make_unique<Http2Session>(conn.client_ip, h2_handler);
+                        if (!conn.h2->init() || !conn.h2->drain_outgoing(conn.write_buf)) {
+                            close_with_peer(fd, conns, poll_fds, true);
+                            continue;
+                        }
+                        short cev = POLLIN;
+                        if (flush_conn_write(conn, cev) < 0) {
+                            close_with_peer(fd, conns, poll_fds, true);
+                            continue;
+                        }
+                        set_poll_events(poll_fds, fd, cev);
+                    } else {
+                        set_poll_events(poll_fds, fd, desired_events(conn));
+                    }
                 } else {
                     int ssl_err = SSL_get_error(conn.ssl, rc);
                     if (ssl_err == SSL_ERROR_WANT_READ) {
@@ -802,6 +838,26 @@ int main(int argc, char* argv[]) {
                     } else {
                         close_with_peer(fd, conns, poll_fds, true);
                     }
+                    continue;
+                }
+
+                // HTTP/2 connection -> feed bytes into nghttp2
+                if (conn.h2) {
+                    if (!conn.h2->recv_data(read_chunk, static_cast<size_t>(n)) ||
+                        !conn.h2->drain_outgoing(conn.write_buf)) {
+                        close_with_peer(fd, conns, poll_fds, true);
+                        continue;
+                    }
+                    short cev = POLLIN;
+                    if (flush_conn_write(conn, cev) < 0) {
+                        close_with_peer(fd, conns, poll_fds, true);
+                        continue;
+                    }
+                    if (!conn.h2->want_read() && !conn.h2->want_write() && conn.write_buf.empty()) {
+                        close_with_peer(fd, conns, poll_fds, true);
+                        continue;
+                    }
+                    set_poll_events(poll_fds, fd, cev);
                     continue;
                 }
 

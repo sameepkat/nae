@@ -1,6 +1,6 @@
 # nae — Simple C++ HTTP/HTTPS Server
 
-A lightweight, Caddy-like HTTP/1.1 & HTTPS server built from scratch in C++20 with OpenSSL.
+A lightweight, Caddy-like HTTP/1.1, HTTP/2 & HTTPS server built from scratch in C++20 with OpenSSL and nghttp2.
 
 ## The Magical Flow
 
@@ -68,6 +68,7 @@ blog.mysite.com -> ./blog tls /path/to/fullchain.pem /path/to/privkey.pem
 *   C++20 compiler (`clang++` or `g++`)
 *   `make`
 *   OpenSSL development headers (`libssl-dev`)
+*   nghttp2 development headers (`libnghttp2-dev`)
 *   `certbot` (only required for automatic Let's Encrypt certificates)
 
 ```bash
@@ -96,27 +97,4 @@ Options:
   -v, --version            Show version information
   -h, --help               Show this help message
 ```
-
-## Packaging (`.deb`)
-
-Build and install a Debian/Ubuntu package locally:
-
-```bash
-make deb
-sudo dpkg -i dist/nae_*.deb
-```
-
-## Releasing
-
-`VERSION` is the single source of truth for the binary version, `.deb` package, and release artifacts:
-
-1. Update the version in `VERSION` (e.g. `0.2.0`).
-2. Commit the change to `master`.
-3. Tag and push:
-   ```bash
-   git tag v0.2.0
-   git push origin master --tags
-   ```
-
-The Release workflow verifies the tag matches `VERSION` and publishes `nae_<version>_amd64.deb`, `nae-<version>.tar.gz`, and `SHA256SUMS` to GitHub Releases.
 

@@ -33,3 +33,6 @@ private:
     SSL_CTX* default_ctx_ = nullptr;
     std::unordered_map<std::string, SSL_CTX*> domain_ctxs_;
 };
+
+// Returns true if ALPN negotiated HTTP/2 ("h2") on the given SSL connection.
+bool is_h2_negotiated(SSL* ssl);

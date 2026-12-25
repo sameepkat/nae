@@ -25,7 +25,7 @@ Section: net
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: sameepkat <sameepkat@users.noreply.github.com>
-Depends: libssl3 | libssl3t64
+Depends: libssl3 | libssl3t64, libnghttp2-14
 Recommends: certbot
 Homepage: https://github.com/sameepkat/nae
 Description: Dead-simple web server and reverse proxy
