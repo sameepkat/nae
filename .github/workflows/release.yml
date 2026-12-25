@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
@@ -32,7 +32,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang make pkg-config libssl-dev libnghttp2-dev zlib1g-dev libzstd-dev libjitterentropy-dev curl dpkg-dev
+          sudo apt-get install -y clang make pkg-config libssl-dev libnghttp2-dev zlib1g-dev libzstd-dev curl dpkg-dev
 
       - name: Build & run smoke tests
         run: |
