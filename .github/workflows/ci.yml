@@ -28,13 +28,18 @@ jobs:
       - name: Build .deb package
         run: ./scripts/build-deb.sh
 
+      - name: Build standalone binary
+        run: ./scripts/build-static.sh
+
       - name: Inspect .deb package
         run: |
           dpkg-deb --info dist/nae_*.deb
           dpkg-deb --contents dist/nae_*.deb
 
-      - name: Upload .deb artifact
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: nae-deb-amd64
-          path: dist/nae_*.deb
+          name: nae-linux-amd64
+          path: |
+            dist/nae_*.deb
+            dist/nae-linux-amd64

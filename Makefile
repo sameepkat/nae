@@ -21,6 +21,9 @@ $(EXECUTABLE): $(OBJECTS)
 deb:
 	./scripts/build-deb.sh
 
+static:
+	./scripts/build-static.sh
+
 install: $(EXECUTABLE)
 	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(MANDIR)
 	install -m 755 $(EXECUTABLE) $(DESTDIR)$(BINDIR)/$(EXECUTABLE)
@@ -32,4 +35,4 @@ uninstall:
 clean:
 	rm -f $(OBJECTS) $(EXECUTABLE)
 
-.PHONY: all deb install uninstall clean
+.PHONY: all deb static install uninstall clean
