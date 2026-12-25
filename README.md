@@ -72,6 +72,8 @@ blog.mysite.com -> ./blog tls /path/to/fullchain.pem /path/to/privkey.pem
 
 ```bash
 make
+sudo make install   # installs nae to /usr/local/bin and man page to /usr/local/share/man/man1
+man nae
 ```
 
 ## CLI Options
@@ -91,5 +93,30 @@ Options:
       --no-auto-tls        Disable automatic certbot certificate provisioning
       --no-redirect        Disable HTTP -> HTTPS 301 redirect when TLS is active
       --print-systemd      Print a systemd unit using CAP_NET_BIND_SERVICE
+  -v, --version            Show version information
   -h, --help               Show this help message
 ```
+
+## Packaging (`.deb`)
+
+Build and install a Debian/Ubuntu package locally:
+
+```bash
+make deb
+sudo dpkg -i dist/nae_*.deb
+```
+
+## Releasing
+
+`VERSION` is the single source of truth for the binary version, `.deb` package, and release artifacts:
+
+1. Update the version in `VERSION` (e.g. `0.2.0`).
+2. Commit the change to `master`.
+3. Tag and push:
+   ```bash
+   git tag v0.2.0
+   git push origin master --tags
+   ```
+
+The Release workflow verifies the tag matches `VERSION` and publishes `nae_<version>_amd64.deb`, `nae-<version>.tar.gz`, and `SHA256SUMS` to GitHub Releases.
+

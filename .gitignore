@@ -2,3 +2,4 @@ nae
 pro
 pro.cpp
 *.o
+dist/

@@ -1,0 +1,194 @@
+.TH NAE 1 "December 2026" "nae 0.1.0" "User Commands"
+.SH NAME
+nae \- lightweight HTTP/HTTPS static file server, domain router, and reverse proxy
+.SH SYNOPSIS
+.B nae
+.RI [ OPTIONS ]
+.RI [ DIRECTORY ]
+.SH DESCRIPTION
+.B nae
+is a minimal, single-binary HTTP/1.1 and HTTPS server built in C++20 with OpenSSL.
+It can serve a single directory with zero configuration, or read a one-line
+.I Naefile
+to route multiple domains to static folders or local reverse-proxy backends.
+.PP
+When invoked as
+.B root
+with a
+.I Naefile
+(via
+.B \-c
+or an auto-detected
+.IR ./Naefile ),
+.B nae
+defaults to ports
+.B 80
+and
+.BR 443 ,
+creates the ACME webroot directory if needed, loads existing certificates from
+.IR /etc/letsencrypt/live/ ,
+and runs
+.BR certbot (1)
+in the background for public domains that do not yet have a certificate.
+.SH OPTIONS
+.TP
+.BI \-c ", " \-\-config " path"
+Path to a
+.IR Naefile .
+Auto-loads
+.I ./Naefile
+if present and neither
+.B \-c
+nor
+.B \-d
+is specified.
+.TP
+.BI \-d ", " \-\-dir " path"
+Directory to serve static files from in zero-config mode (default:
+.IR public ).
+.TP
+.BI \-p ", " \-\-port " port"
+HTTP port to listen on (default:
+.B 80
+as root with a
+.IR Naefile ,
+otherwise
+.BR 8080 ).
+.TP
+.BI \-\-https\-port " port"
+HTTPS port to listen on when TLS is active (default:
+.B 443
+as root with a
+.IR Naefile ,
+otherwise
+.BR 8443 ).
+.TP
+.BI \-b ", " \-\-bind " addr" ", " \-\-host " addr"
+IPv4 address to bind to (default:
+.BR 0.0.0.0 ).
+.TP
+.BI \-\-email " addr"
+Optional contact email passed to
+.BR certbot (1)
+for automatic Let's Encrypt registration. If omitted, registration proceeds without an email.
+.TP
+.BI \-\-acme\-dir " path"
+Webroot directory used to serve
+.I /.well\-known/acme\-challenge/
+over HTTP (default:
+.IR /var/www/acme ).
+.TP
+.BI \-\-cert\-dir " path"
+Directory searched for auto-discovered
+.I <domain>/fullchain.pem
+and
+.I <domain>/privkey.pem
+files (default:
+.IR /etc/letsencrypt/live ).
+.TP
+.B \-\-no\-auto\-tls
+Disable automatic
+.BR certbot (1)
+certificate provisioning and discovery.
+.TP
+.B \-\-no\-redirect
+Disable automatic HTTP to HTTPS
+.B 301
+redirects when TLS is active.
+.TP
+.B \-\-print\-systemd
+Print a ready-to-use
+.BR systemd.service (5)
+unit configured with
+.I AmbientCapabilities=CAP_NET_BIND_SERVICE
+and exit.
+.TP
+.BR \-v ", " \-\-version
+Print version information and exit.
+.TP
+.BR \-h ", " \-\-help
+Show usage help and exit.
+.SH NAEFILE FORMAT
+Each non-empty line maps a domain (or
+.B *
+wildcard fallback) to a target using arrow syntax. Lines beginning with
+.B #
+are comments.
+.PP
+.nf
+.RS
+# Serve a static directory
+example.com      -> ./frontend/dist
+
+# Reverse proxy to a local service
+api.example.com  -> http://127.0.0.1:3000
+
+# Explicit TLS certificate and key
+blog.example.com -> ./blog tls /path/to/fullchain.pem /path/to/privkey.pem
+
+# Fallback for unmatched Host headers
+*                -> ./public
+.RE
+.fi
+.SH SIGNALS
+.TP
+.B SIGHUP
+Reload the
+.I Naefile
+and TLS certificates without dropping the running process. If reloading fails, the previous working configuration and certificates are kept.
+.TP
+.B SIGINT ", " SIGTERM
+Shut down the server gracefully, closing active client and listener sockets.
+.SH FILES
+.TP
+.I ./Naefile
+Auto-detected configuration file in the current working directory.
+.TP
+.I /var/www/acme
+Default ACME HTTP-01 challenge webroot.
+.TP
+.I /etc/letsencrypt/live
+Default directory for auto-discovered Let's Encrypt certificates.
+.SH EXAMPLES
+Serve the current
+.I public/
+directory locally on port 8080:
+.PP
+.RS
+.B nae
+.RE
+.PP
+Serve a build folder on port 3000:
+.PP
+.RS
+.B nae ./dist \-p 3000
+.RE
+.PP
+Run with a
+.I Naefile
+and automatic HTTPS:
+.PP
+.RS
+.B sudo nae
+.RE
+.PP
+Reload configuration and certificates after editing
+.IR Naefile :
+.PP
+.RS
+.B sudo kill \-HUP $(pidof nae)
+.RE
+.PP
+Install as a non-root
+.B systemd
+service:
+.PP
+.RS
+.B nae \-c /etc/nae/Naefile \-\-print\-systemd | sudo tee /etc/systemd/system/nae.service
+.br
+.B sudo systemctl enable \-\-now nae
+.RE
+.SH SEE ALSO
+.BR certbot (1),
+.BR openssl (1),
+.BR systemd.service (5)

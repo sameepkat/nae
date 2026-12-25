@@ -40,6 +40,14 @@ static void handle_sigchld(int /*sig*/) {
     g_child_exited = 1;
 }
 
+#ifndef NAE_VERSION
+#define NAE_VERSION "0.1.0"
+#endif
+
+static void print_version() {
+    std::cout << "nae " << NAE_VERSION << std::endl;
+}
+
 static void print_usage(const char* prog_name) {
     std::cout << "Usage: " << prog_name << " [options] [directory]\n"
               << "Options:\n"
@@ -49,12 +57,13 @@ static void print_usage(const char* prog_name) {
               << "      --https-port <port>  HTTPS port (default: 443 as root with Naefile, else 8443)\n"
               << "  -b, --bind <addr>        IPv4 address to bind to (default: 0.0.0.0)\n"
               << "      --host <addr>        Alias for --bind\n"
-              << "      --email <addr>       Email for automatic Let's Encrypt certbot registration\n"
+              << "      --email <addr>       Optional contact email for Let's Encrypt certbot registration\n"
               << "      --acme-dir <path>    ACME webroot directory (default: /var/www/acme)\n"
               << "      --cert-dir <path>    Certificate directory (default: /etc/letsencrypt/live)\n"
               << "      --no-auto-tls        Disable automatic certbot certificate provisioning\n"
               << "      --no-redirect        Disable HTTP -> HTTPS 301 redirect when TLS is active\n"
               << "      --print-systemd      Print a systemd unit using CAP_NET_BIND_SERVICE\n"
+              << "  -v, --version            Show version information\n"
               << "  -h, --help               Show this help message\n";
 }
 
@@ -326,6 +335,9 @@ int main(int argc, char* argv[]) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
+            return 0;
+        } else if (arg == "-v" || arg == "--version") {
+            print_version();
             return 0;
         } else if (arg == "--print-systemd") {
             do_print_systemd = true;

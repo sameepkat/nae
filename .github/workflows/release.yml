@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches VERSION
+        run: |
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          echo "VERSION=${FILE_VERSION}" >> "$GITHUB_ENV"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [[ "$TAG_VERSION" != "$FILE_VERSION" ]]; then
+              echo "Tag version ($TAG_VERSION) does not match VERSION file ($FILE_VERSION)" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make libssl-dev curl dpkg-dev
+
+      - name: Build & run smoke tests
+        run: |
+          make clean && make
+          ./scripts/smoke-test.sh
+
+      - name: Build .deb package
+        run: ./scripts/build-deb.sh
+
+      - name: Create source tarball & SHA256SUMS
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="nae-${VERSION}/" -o "dist/nae-${VERSION}.tar.gz" HEAD
+          (cd dist && sha256sum nae_*.deb "nae-${VERSION}.tar.gz" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/nae_*.deb
+            dist/nae-${{ env.VERSION }}.tar.gz
+            dist/SHA256SUMS
