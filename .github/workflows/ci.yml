@@ -55,15 +55,15 @@ jobs:
 
       - name: Install Alpine build dependencies
         run: |
-          apk add --no-cache clang binutils make pkgconf openssl-dev openssl-libs-static \
+          apk add --no-cache g++ make pkgconf openssl-dev openssl-libs-static \
             nghttp2-dev nghttp2-static zlib-dev zlib-static \
-            brotli-dev brotli-static libstdc++-dev git
+            brotli-dev brotli-static git
 
       - name: Build musl static binary
         run: |
           VERSION="$(tr -d '[:space:]' < VERSION)"
           mkdir -p dist
-          clang++ -Wall -Werror -std=c++20 -O2 -static -DNAE_VERSION="\"${VERSION}\"" \
+          g++ -Wall -Werror -std=c++20 -O2 -static -DNAE_VERSION="\"${VERSION}\"" \
             -o dist/nae-linux-musl-amd64 \
             src/server.cpp src/http_utils.cpp src/request_handler.cpp src/route_handler.cpp \
             src/file_server.cpp src/config.cpp src/proxy.cpp src/tls.cpp src/auto_tls.cpp \
