@@ -55,7 +55,7 @@ jobs:
 
       - name: Install Alpine build dependencies
         run: |
-          apk add --no-cache clang make pkgconf openssl-dev openssl-libs-static \
+          apk add --no-cache clang binutils make pkgconf openssl-dev openssl-libs-static \
             nghttp2-dev nghttp2-static zlib-dev zlib-static \
             brotli-dev brotli-static libstdc++-dev git
 
@@ -67,7 +67,7 @@ jobs:
             -o dist/nae-linux-musl-amd64 \
             src/server.cpp src/http_utils.cpp src/request_handler.cpp src/route_handler.cpp \
             src/file_server.cpp src/config.cpp src/proxy.cpp src/tls.cpp src/auto_tls.cpp \
-            src/http2.cpp src/compress.cpp src/middleware.cpp utils/files_util.cpp \
+            src/http2.cpp src/compress.cpp src/middleware.cpp src/acme.cpp utils/files_util.cpp \
             -lssl -lcrypto -lnghttp2 -lz -lbrotlienc -lbrotlicommon -pthread
           ./dist/nae-linux-musl-amd64 -v
 

@@ -28,7 +28,7 @@ for lib in "$LIBSSL_A" "$LIBCRYPTO_A" "$LIBNGHTTP2_A"; do
     fi
 done
 
-SOURCES="src/server.cpp src/http_utils.cpp src/request_handler.cpp src/route_handler.cpp src/file_server.cpp src/config.cpp src/proxy.cpp src/tls.cpp src/auto_tls.cpp src/http2.cpp src/compress.cpp src/middleware.cpp utils/files_util.cpp"
+SOURCES="src/server.cpp src/http_utils.cpp src/request_handler.cpp src/route_handler.cpp src/file_server.cpp src/config.cpp src/proxy.cpp src/tls.cpp src/auto_tls.cpp src/http2.cpp src/compress.cpp src/middleware.cpp src/acme.cpp utils/files_util.cpp"
 
 EXTRA_LIBS="$(pkg-config --static --libs openssl libnghttp2 zlib libbrotlienc 2>/dev/null \
     | tr ' ' '\n' \

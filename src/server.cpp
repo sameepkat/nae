@@ -1,3 +1,4 @@
+#include "../include/acme.hpp"
 #include "../include/auto_tls.hpp"
 #include "../include/compress.hpp"
 #include "../include/config.hpp"
@@ -64,12 +65,12 @@ static void print_usage(const char* prog_name) {
               << "      --https-port <port>  HTTPS port (default: 443 as root with Naefile, else 8443)\n"
               << "  -b, --bind <addr>        IPv4 address to bind to (default: 0.0.0.0)\n"
               << "      --host <addr>        Alias for --bind\n"
-              << "      --email <addr>       Optional contact email for Let's Encrypt certbot registration\n"
+              << "      --email <addr>       Optional contact email for Let's Encrypt ACME registration\n"
               << "      --acme-dir <path>    ACME webroot directory (default: /var/www/acme)\n"
               << "      --cert-dir <path>    Certificate directory (default: /etc/letsencrypt/live)\n"
               << "      --log-file <path>    Write access logs to a file instead of stdout\n"
               << "      --log-format <fmt>   Access log format: text or json (default: text)\n"
-              << "      --no-auto-tls        Disable automatic certbot certificate provisioning\n"
+              << "      --no-auto-tls        Disable built-in ACME automatic certificate provisioning\n"
               << "      --no-redirect        Disable HTTP -> HTTPS 301 redirect when TLS is active\n"
               << "      --print-systemd      Print a systemd unit using CAP_NET_BIND_SERVICE\n"
               << "  -v, --version            Show version information\n"
@@ -675,18 +676,20 @@ int main(int argc, char* argv[]) {
     std::cout << std::endl;
     print_loaded_config(config);
 
-    // Kick off non-blocking certbot for any public domains without certs yet
-    pid_t certbot_pid = -1;
+    // Start built-in ACME v2 worker for any public domains without certs yet
+    AcmeChallengeStore acme_challenges;
+    AcmeWorker acme_worker;
     if (config_set && auto_tls.enabled && !missing_domains.empty()) {
-        std::cout << "Auto-TLS: requesting certificate(s) via certbot for:";
+        AcmeOptions acme_opts;
+        acme_opts.enabled = true;
+        acme_opts.email = auto_tls.email;
+        acme_opts.cert_dir = auto_tls.cert_dir;
+        std::cout << "Auto-TLS (ACME v2): requesting certificate(s) for:";
         for (const auto& d : missing_domains) {
             std::cout << " " << d;
         }
         std::cout << std::endl;
-        certbot_pid = spawn_certbot(missing_domains, auto_tls, err);
-        if (certbot_pid < 0) {
-            std::cerr << "Auto-TLS: " << err << std::endl;
-        }
+        acme_worker.start(missing_domains, acme_opts, acme_challenges);
     }
 
     std::vector<pollfd> poll_fds;
@@ -703,20 +706,6 @@ int main(int argc, char* argv[]) {
     while (g_running) {
         if (g_child_exited) {
             g_child_exited = 0;
-            if (certbot_pid > 0) {
-                int status = 0;
-                pid_t done = waitpid(certbot_pid, &status, WNOHANG);
-                if (done == certbot_pid) {
-                    certbot_pid = -1;
-                    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-                        std::cout << "Auto-TLS: certbot finished successfully, reloading certificates..." << std::endl;
-                        g_reload = 1;
-                    } else {
-                        std::cerr << "Auto-TLS: certbot exited with status "
-                                  << (WIFEXITED(status) ? WEXITSTATUS(status) : -1) << std::endl;
-                    }
-                }
-            }
         }
 
         if (g_reload) {
@@ -1106,11 +1095,28 @@ int main(int argc, char* argv[]) {
                     }
                 };
 
-                // 1. ACME HTTP-01 challenge (never redirect)
-                if (!acme_dir.empty() && req.path.rfind("/.well-known/acme-challenge/", 0) == 0) {
-                    Response resp = serve_file(req, acme_dir);
-                    send_http1_response(resp, false);
-                    continue;
+                // 1. ACME HTTP-01 challenge (in-memory first, never redirect)
+                const std::string acme_prefix = "/.well-known/acme-challenge/";
+                if (req.path.rfind(acme_prefix, 0) == 0) {
+                    std::string token = req.path.substr(acme_prefix.size());
+                    size_t qpos = token.find_first_of("?#");
+                    if (qpos != std::string::npos) token = token.substr(0, qpos);
+                    std::string key_auth;
+                    if (acme_challenges.get(token, key_auth)) {
+                        Response resp{
+                            "HTTP/1.1", 200, "OK",
+                            {{"Content-Type", {"application/octet-stream"}},
+                             {"Content-Length", {std::to_string(key_auth.size())}}},
+                            key_auth
+                        };
+                        send_http1_response(resp, false);
+                        continue;
+                    }
+                    if (!acme_dir.empty()) {
+                        Response resp = serve_file(req, acme_dir);
+                        send_http1_response(resp, false);
+                        continue;
+                    }
                 }
 
                 // 2. HTTP -> HTTPS redirect when TLS is active
