@@ -17,7 +17,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang make pkg-config libssl-dev libnghttp2-dev zlib1g-dev libzstd-dev curl dpkg-dev
+          sudo apt-get install -y clang make pkg-config libssl-dev libnghttp2-dev zlib1g-dev libzstd-dev libbrotli-dev curl dpkg-dev
 
       - name: Build
         run: make clean && make
@@ -43,3 +43,36 @@ jobs:
           path: |
             dist/nae_*.deb
             dist/nae-linux-amd64
+
+  build-musl:
+    runs-on: ubuntu-24.04
+    container:
+      image: alpine:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Alpine build dependencies
+        run: |
+          apk add --no-cache clang make pkgconf openssl-dev openssl-libs-static \
+            nghttp2-dev nghttp2-static zlib-dev zlib-static \
+            brotli-dev brotli-static libstdc++-dev git
+
+      - name: Build musl static binary
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          mkdir -p dist
+          clang++ -Wall -Werror -std=c++20 -O2 -static -DNAE_VERSION="\"${VERSION}\"" \
+            -o dist/nae-linux-musl-amd64 \
+            src/server.cpp src/http_utils.cpp src/request_handler.cpp src/route_handler.cpp \
+            src/file_server.cpp src/config.cpp src/proxy.cpp src/tls.cpp src/auto_tls.cpp \
+            src/http2.cpp src/compress.cpp src/middleware.cpp utils/files_util.cpp \
+            -lssl -lcrypto -lnghttp2 -lz -lbrotlienc -lbrotlicommon -pthread
+          ./dist/nae-linux-musl-amd64 -v
+
+      - name: Upload musl binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: nae-linux-musl-amd64
+          path: dist/nae-linux-musl-amd64

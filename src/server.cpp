@@ -1,12 +1,16 @@
 #include "../include/auto_tls.hpp"
+#include "../include/compress.hpp"
 #include "../include/config.hpp"
 #include "../include/file_server.hpp"
 #include "../include/http2.hpp"
 #include "../include/http_utils.hpp"
+#include "../include/middleware.hpp"
 #include "../include/proxy.hpp"
 #include "../include/request_handler.hpp"
 #include "../include/route_handler.hpp"
 #include "../include/tls.hpp"
+#include <chrono>
+#include <fstream>
 #include <memory>
 
 #include <algorithm>
@@ -52,6 +56,7 @@ static void print_version() {
 
 static void print_usage(const char* prog_name) {
     std::cout << "Usage: " << prog_name << " [options] [directory]\n"
+              << "       " << prog_name << " check [-c <path>]\n"
               << "Options:\n"
               << "  -c, --config <path>      Path to Naefile (auto-loads ./Naefile if present)\n"
               << "  -d, --dir <path>         Directory to serve static files from (default: public)\n"
@@ -62,6 +67,8 @@ static void print_usage(const char* prog_name) {
               << "      --email <addr>       Optional contact email for Let's Encrypt certbot registration\n"
               << "      --acme-dir <path>    ACME webroot directory (default: /var/www/acme)\n"
               << "      --cert-dir <path>    Certificate directory (default: /etc/letsencrypt/live)\n"
+              << "      --log-file <path>    Write access logs to a file instead of stdout\n"
+              << "      --log-format <fmt>   Access log format: text or json (default: text)\n"
               << "      --no-auto-tls        Disable automatic certbot certificate provisioning\n"
               << "      --no-redirect        Disable HTTP -> HTTPS 301 redirect when TLS is active\n"
               << "      --print-systemd      Print a systemd unit using CAP_NET_BIND_SERVICE\n"
@@ -306,17 +313,74 @@ static bool build_single_static_config(const std::string& dir, Config& out_cfg, 
 
 static void print_loaded_config(const Config& cfg) {
     for (const auto& site : cfg.sites) {
-        std::cout << "  " << site.host << " -> ";
+        std::cout << "  " << site.host << site.path_prefix << " -> ";
         if (site.type == SiteRule::Type::Static) {
             std::cout << site.target;
+        } else if (site.type == SiteRule::Type::Redirect) {
+            std::cout << "redirect " << site.redirect_status << " " << site.target;
         } else {
             std::cout << "http://" << site.target << ":" << site.proxy_port;
         }
-        if (site.has_tls()) {
-            std::cout << " [TLS]";
+        if (site.spa) std::cout << " [SPA]";
+        if (site.has_auth()) std::cout << " [AUTH]";
+        if (site.has_rate_limit()) {
+            std::cout << " [RATE " << site.rate_limit << "/" << (site.rate_window_sec == 1 ? "s" : "m") << "]";
         }
+        if (site.has_tls()) std::cout << " [TLS]";
         std::cout << std::endl;
     }
+}
+
+static std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+static std::string iso_timestamp() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    struct tm utc{};
+    gmtime_r(&t, &utc);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    return std::string(buf);
+}
+
+static void write_access_log(std::ostream& out,
+                             bool json_format,
+                             const std::string& client_ip,
+                             const std::string& proto,
+                             const std::string& method,
+                             const std::string& host,
+                             const std::string& path,
+                             int status,
+                             long latency_ms) {
+    if (json_format) {
+        out << "{\"ts\":\"" << iso_timestamp()
+            << "\",\"ip\":\"" << json_escape(client_ip)
+            << "\",\"proto\":\"" << json_escape(proto)
+            << "\",\"method\":\"" << json_escape(method)
+            << "\",\"host\":\"" << json_escape(host)
+            << "\",\"path\":\"" << json_escape(path)
+            << "\",\"status\":" << status
+            << ",\"latency_ms\":" << latency_ms << "}\n";
+    } else {
+        out << "[" << iso_timestamp() << "] " << client_ip << " " << proto << " "
+            << method << " " << host << path << " -> " << status
+            << " (" << latency_ms << "ms)\n";
+    }
+    out.flush();
 }
 
 int main(int argc, char* argv[]) {
@@ -324,6 +388,9 @@ int main(int argc, char* argv[]) {
     std::string config_path;
     std::string bind_addr = "0.0.0.0";
     std::string acme_dir;
+    std::string log_file_path;
+    bool log_json = false;
+    bool check_only = false;
     AutoTlsOptions auto_tls;
     int http_port = 8080;
     int https_port = 8443;
@@ -336,7 +403,9 @@ int main(int argc, char* argv[]) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "-h" || arg == "--help") {
+        if (i == 1 && arg == "check") {
+            check_only = true;
+        } else if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
         } else if (arg == "-v" || arg == "--version") {
@@ -428,6 +497,38 @@ int main(int argc, char* argv[]) {
             auto_tls.cert_dir = argv[++i];
         } else if (arg.rfind("--cert-dir=", 0) == 0) {
             auto_tls.cert_dir = arg.substr(11);
+        } else if (arg == "--log-file") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --log-file requires a file path.\n";
+                return 1;
+            }
+            log_file_path = argv[++i];
+        } else if (arg.rfind("--log-file=", 0) == 0) {
+            log_file_path = arg.substr(11);
+        } else if (arg == "--log-format") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --log-format requires 'text' or 'json'.\n";
+                return 1;
+            }
+            std::string fmt = argv[++i];
+            if (fmt == "json") {
+                log_json = true;
+            } else if (fmt == "text") {
+                log_json = false;
+            } else {
+                std::cerr << "Error: --log-format must be 'text' or 'json'.\n";
+                return 1;
+            }
+        } else if (arg.rfind("--log-format=", 0) == 0) {
+            std::string fmt = arg.substr(13);
+            if (fmt == "json") {
+                log_json = true;
+            } else if (fmt == "text") {
+                log_json = false;
+            } else {
+                std::cerr << "Error: --log-format must be 'text' or 'json'.\n";
+                return 1;
+            }
         } else if (arg == "--no-auto-tls") {
             auto_tls.enabled = false;
         } else if (arg == "--no-redirect") {
@@ -463,6 +564,11 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (check_only && !config_set) {
+        config_path = "Naefile";
+        config_set = true;
+    }
+
     // Smart defaults: when running as root with a Naefile, default to standard 80/443
     if (config_set && geteuid() == 0) {
         if (!http_port_set) http_port = 80;
@@ -482,6 +588,23 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+
+    if (check_only) {
+        std::cout << "Config OK: " << config_path << std::endl;
+        print_loaded_config(config);
+        return 0;
+    }
+
+    std::ofstream log_file_stream;
+    if (!log_file_path.empty()) {
+        log_file_stream.open(log_file_path, std::ios::app);
+        if (!log_file_stream.is_open()) {
+            std::cerr << "Error: Cannot open log file '" << log_file_path << "'.\n";
+            return 1;
+        }
+    }
+    std::ostream& access_log = log_file_stream.is_open() ? static_cast<std::ostream&>(log_file_stream) : std::cout;
+    RateLimiter rate_limiter;
 
     // Auto-discover existing certs and detect any public domains needing certbot
     std::vector<std::string> missing_domains;
@@ -721,23 +844,55 @@ int main(int argc, char* argv[]) {
                 if (rc == 1) {
                     conn.tls_handshake_done = true;
                     if (is_h2_negotiated(conn.ssl)) {
-                        auto h2_handler = [&config](const Request& req, const std::string& /*ip*/) -> Response {
+                        auto h2_handler = [&config, &rate_limiter, &access_log, log_json](const Request& req, const std::string& client_ip) -> Response {
+                            auto t0 = std::chrono::steady_clock::now();
                             std::string host_header = get_request_header(req, "host");
+                            Response resp;
+
                             if (req.path == "/health") {
-                                Response resp = handle_health(req);
+                                resp = handle_health(req);
                                 if (req.method == "HEAD") resp.body.clear();
-                                return resp;
+                            } else if (const SiteRule* site = match_site(config, host_header, req.path)) {
+                                if (site->has_rate_limit()) {
+                                    std::string key = client_ip + "|" + site->host + site->path_prefix;
+                                    if (!rate_limiter.allow(key, site->rate_limit, site->rate_window_sec)) {
+                                        resp = make_simple_response(429, "Too Many Requests", "Too Many Requests");
+                                    }
+                                }
+                                if (resp.status_code == 200 && resp.reason == "OK" && resp.headers.empty()) {
+                                    if (site->has_auth() && !check_basic_auth(req, *site)) {
+                                        resp = make_auth_required_response();
+                                    } else if (site->type == SiteRule::Type::Redirect) {
+                                        std::string loc = site->target;
+                                        std::string sub = strip_path_prefix(req.path, site->path_prefix);
+                                        if (sub != "/" && loc.back() != '/') loc += sub;
+                                        resp = make_redirect_response(loc);
+                                        resp.status_code = site->redirect_status;
+                                        resp.reason = (site->redirect_status == 302) ? "Found" : "Moved Permanently";
+                                    } else if (site->type == SiteRule::Type::Proxy) {
+                                        std::string sub = strip_path_prefix(req.path, site->path_prefix);
+                                        resp = proxy_fetch_http1(*site, req, client_ip, true, sub);
+                                    } else {
+                                        Request sub_req = req;
+                                        sub_req.path = strip_path_prefix(req.path, site->path_prefix);
+                                        resp = route_handler(sub_req, site->target);
+                                        if (site->spa && resp.status_code == 404 && req.method == "GET") {
+                                            sub_req.path = "/index.html";
+                                            resp = route_handler(sub_req, site->target);
+                                        }
+                                    }
+                                }
+                                apply_custom_error_page(*site, resp);
+                            } else {
+                                resp = make_simple_response(404, "Not Found", "No site configured for host");
                             }
-                            const SiteRule* site = match_site(config, host_header);
-                            if (!site) {
-                                return make_simple_response(404, "Not Found", "No site configured for host");
-                            }
-                            if (site->type == SiteRule::Type::Proxy) {
-                                return make_simple_response(501, "Not Implemented", "HTTP/2 reverse proxy not yet supported");
-                            }
-                            Response resp = route_handler(req, site->target);
-                            std::cout << "H2 " << req.method << " " << host_header << req.path
-                                      << " -> " << resp.status_code << " " << resp.reason << std::endl;
+
+                            apply_compression(req, resp);
+                            apply_security_headers(resp, true);
+                            long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - t0).count();
+                            write_access_log(access_log, log_json, client_ip, "H2",
+                                             req.method, host_header, req.path, resp.status_code, ms);
                             return resp;
                         };
                         conn.h2 = std::make_unique<Http2Session>(conn.client_ip, h2_handler);
@@ -914,103 +1069,132 @@ int main(int argc, char* argv[]) {
                     continue; // Wait for more header bytes
                 }
 
+                auto t0 = std::chrono::steady_clock::now();
                 conn.request_dispatched = true;
                 Request req = headerParser(conn.read_buf);
                 std::string host_header = get_request_header(req, "host");
+                std::string proto_label = conn.is_https ? "HTTPS" : "HTTP";
 
-                // 1. ACME HTTP-01 challenge (never redirect)
-                if (!acme_dir.empty() && req.path.rfind("/.well-known/acme-challenge/", 0) == 0) {
-                    Response resp = serve_file(req, acme_dir);
-                    std::cout << (conn.is_https ? "HTTPS " : "HTTP ") << req.method << " " << req.path
-                              << " [ACME] -> " << resp.status_code << std::endl;
-                    queue_response(conn, resp);
+                // Determine keep-alive preference for non-proxy responses
+                std::string conn_hdr = get_request_header(req, "connection");
+                std::string conn_lower;
+                for (char c : conn_hdr) {
+                    conn_lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                }
+                bool wants_keep_alive = (req.version == "HTTP/1.1" && conn_lower.find("close") == std::string::npos);
+
+                auto send_http1_response = [&](Response& resp, bool allow_keep_alive) {
+                    apply_compression(req, resp);
+                    apply_security_headers(resp, conn.is_https);
+                    bool keep = allow_keep_alive && wants_keep_alive;
+                    resp.headers["Connection"] = {keep ? "keep-alive" : "close"};
+                    conn.write_buf.append(resp.to_string());
+                    conn.close_after_flush = !keep;
+                    long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0).count();
+                    write_access_log(access_log, log_json, conn.client_ip, proto_label,
+                                     req.method, host_header, req.path, resp.status_code, ms);
+                    if (keep) {
+                        conn.read_buf.clear();
+                        conn.request_dispatched = false;
+                    }
                     short cev = POLLIN;
-                    if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
+                    if (flush_conn_write(conn, cev) < 0 || (conn.write_buf.empty() && conn.close_after_flush)) {
                         close_with_peer(fd, conns, poll_fds, false);
                     } else {
                         set_poll_events(poll_fds, fd, cev);
                     }
+                };
+
+                // 1. ACME HTTP-01 challenge (never redirect)
+                if (!acme_dir.empty() && req.path.rfind("/.well-known/acme-challenge/", 0) == 0) {
+                    Response resp = serve_file(req, acme_dir);
+                    send_http1_response(resp, false);
                     continue;
                 }
 
                 // 2. HTTP -> HTTPS redirect when TLS is active
                 if (!conn.is_https && tls.enabled() && redirect_http_to_https) {
                     std::string host_only = normalize_host(host_header);
-                    if (host_only.empty()) {
-                        host_only = bind_addr;
-                    }
+                    if (host_only.empty()) host_only = bind_addr;
                     std::string port_suffix = (https_port == 443) ? "" : (":" + std::to_string(https_port));
                     std::string location = "https://" + host_only + port_suffix + req.path;
                     Response resp = make_redirect_response(location);
-                    std::cout << "HTTP " << req.method << " " << host_header << req.path
-                              << " -> 301 " << location << std::endl;
-                    queue_response(conn, resp);
-                    short cev = POLLIN;
-                    if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
-                        close_with_peer(fd, conns, poll_fds, false);
-                    } else {
-                        set_poll_events(poll_fds, fd, cev);
-                    }
+                    send_http1_response(resp, false);
                     continue;
                 }
 
                 // 3. Health endpoint
                 if (req.path == "/health") {
                     Response resp = handle_health(req);
-                    if (req.method == "HEAD") {
-                        resp.body.clear();
-                    }
-                    resp.headers["Connection"] = {"close"};
-                    queue_response(conn, resp);
-                    short cev = POLLIN;
-                    if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
-                        close_with_peer(fd, conns, poll_fds, false);
-                    } else {
-                        set_poll_events(poll_fds, fd, cev);
-                    }
+                    if (req.method == "HEAD") resp.body.clear();
+                    send_http1_response(resp, true);
                     continue;
                 }
 
-                // 4. Match site rule by Host header
-                const SiteRule* site = match_site(config, host_header);
+                // 4. Match site rule by Host header + longest path prefix
+                const SiteRule* site = match_site(config, host_header, req.path);
                 if (!site) {
-                    std::cout << (conn.is_https ? "HTTPS " : "HTTP ") << req.method << " "
-                              << host_header << req.path << " -> 404 (no matching site)" << std::endl;
-                    queue_response(conn, make_simple_response(404, "Not Found", "No site configured for host"));
-                    short cev = POLLIN;
-                    if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
-                        close_with_peer(fd, conns, poll_fds, false);
-                    } else {
-                        set_poll_events(poll_fds, fd, cev);
-                    }
+                    Response resp = make_simple_response(404, "Not Found", "No site configured for host");
+                    send_http1_response(resp, true);
                     continue;
                 }
 
-                // 5. Reverse proxy rule
+                // 5. Rate limiting
+                if (site->has_rate_limit()) {
+                    std::string key = conn.client_ip + "|" + site->host + site->path_prefix;
+                    if (!rate_limiter.allow(key, site->rate_limit, site->rate_window_sec)) {
+                        Response resp = make_simple_response(429, "Too Many Requests", "Too Many Requests");
+                        apply_custom_error_page(*site, resp);
+                        send_http1_response(resp, true);
+                        continue;
+                    }
+                }
+
+                // 6. Basic Auth
+                if (site->has_auth() && !check_basic_auth(req, *site)) {
+                    Response resp = make_auth_required_response();
+                    apply_custom_error_page(*site, resp);
+                    send_http1_response(resp, true);
+                    continue;
+                }
+
+                // 7. Redirect rule
+                if (site->type == SiteRule::Type::Redirect) {
+                    std::string loc = site->target;
+                    std::string sub = strip_path_prefix(req.path, site->path_prefix);
+                    if (sub != "/" && loc.back() != '/') loc += sub;
+                    Response resp = make_redirect_response(loc);
+                    resp.status_code = site->redirect_status;
+                    resp.reason = (site->redirect_status == 302) ? "Found" : "Moved Permanently";
+                    send_http1_response(resp, true);
+                    continue;
+                }
+
+                // 8. Reverse proxy rule (including WebSocket Upgrade tunneling)
                 if (site->type == SiteRule::Type::Proxy) {
                     int upstream_fd = connect_upstream_nonblocking(*site);
                     if (upstream_fd < 0) {
-                        std::cout << (conn.is_https ? "HTTPS " : "HTTP ") << req.method << " "
-                                  << host_header << req.path << " -> 502 (upstream connect failed)" << std::endl;
-                        queue_response(conn, make_simple_response(502, "Bad Gateway", "Bad Gateway"));
-                        short cev = POLLIN;
-                        if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
-                            close_with_peer(fd, conns, poll_fds, false);
-                        } else {
-                            set_poll_events(poll_fds, fd, cev);
-                        }
+                        Response resp = make_simple_response(502, "Bad Gateway", "Bad Gateway");
+                        apply_custom_error_page(*site, resp);
+                        send_http1_response(resp, false);
                         continue;
                     }
 
-                    std::cout << (conn.is_https ? "HTTPS " : "HTTP ") << req.method << " "
-                              << host_header << req.path << " -> proxy http://"
-                              << site->target << ":" << site->proxy_port << std::endl;
+                    bool is_ws = is_websocket_upgrade(req);
+                    std::string sub_path = site->path_prefix.empty()
+                                               ? ""
+                                               : strip_path_prefix(req.path, site->path_prefix);
+
+                    write_access_log(access_log, log_json, conn.client_ip,
+                                     is_ws ? (proto_label + "/WS") : proto_label,
+                                     req.method, host_header, req.path, 101, 0);
 
                     Connection upstream;
                     upstream.fd = upstream_fd;
                     upstream.is_upstream = true;
                     upstream.peer_fd = fd;
-                    upstream.write_buf = build_proxy_request(conn.read_buf, conn.client_ip, conn.is_https);
+                    upstream.write_buf = build_proxy_request(conn.read_buf, conn.client_ip, conn.is_https, is_ws, sub_path);
                     conn.read_buf.clear();
                     conn.peer_fd = upstream_fd;
 
@@ -1019,19 +1203,16 @@ int main(int argc, char* argv[]) {
                     continue;
                 }
 
-                // 6. Static file rule
-                Response resp = route_handler(req, site->target);
-                resp.headers["Connection"] = {"close"};
-                std::cout << (conn.is_https ? "HTTPS " : "HTTP ") << req.method << " "
-                          << host_header << req.path << " -> " << resp.status_code << " " << resp.reason << std::endl;
-
-                queue_response(conn, resp);
-                short cev = POLLIN;
-                if (flush_conn_write(conn, cev) < 0 || conn.write_buf.empty()) {
-                    close_with_peer(fd, conns, poll_fds, false);
-                } else {
-                    set_poll_events(poll_fds, fd, cev);
+                // 9. Static file rule (with optional SPA fallback & custom error pages)
+                Request sub_req = req;
+                sub_req.path = strip_path_prefix(req.path, site->path_prefix);
+                Response resp = route_handler(sub_req, site->target);
+                if (site->spa && resp.status_code == 404 && req.method == "GET") {
+                    sub_req.path = "/index.html";
+                    resp = route_handler(sub_req, site->target);
                 }
+                apply_custom_error_page(*site, resp);
+                send_http1_response(resp, true);
             }
         }
     }

@@ -1,11 +1,11 @@
 CC = clang++
 VERSION := $(shell tr -d '[:space:]' < VERSION)
 CFLAGS = -Wall -Werror -std=c++20 -DNAE_VERSION=\"$(VERSION)\"
-LDFLAGS = -lssl -lcrypto -lnghttp2
+LDFLAGS = -lssl -lcrypto -lnghttp2 -lz -lbrotlienc -lbrotlicommon
 PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
 MANDIR = $(PREFIX)/share/man/man1
-SOURCES = src/server.cpp src/http_utils.cpp src/request_handler.cpp src/route_handler.cpp src/file_server.cpp src/config.cpp src/proxy.cpp src/tls.cpp src/auto_tls.cpp src/http2.cpp utils/files_util.cpp
+SOURCES = src/server.cpp src/http_utils.cpp src/request_handler.cpp src/route_handler.cpp src/file_server.cpp src/config.cpp src/proxy.cpp src/tls.cpp src/auto_tls.cpp src/http2.cpp src/compress.cpp src/middleware.cpp utils/files_util.cpp
 OBJECTS = $(SOURCES:.cpp=.o)
 EXECUTABLE = nae
 MANPAGE = man/nae.1

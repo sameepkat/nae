@@ -1,0 +1,12 @@
+# nae configuration file (one line per domain)
+#
+# Examples:
+#   example.com         -> /var/www/example/dist spa
+#   example.com/api     -> http://127.0.0.1:3000
+#   old.example.com     -> redirect https://example.com
+#   admin.example.com   -> http://127.0.0.1:4000 auth admin:changeme rate 60/min
+#
+# Reload after editing:
+#   sudo systemctl reload nae
+
+* -> /var/www/html
