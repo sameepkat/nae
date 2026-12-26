@@ -1,5 +1,5 @@
 Name:           nae
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Dead-simple web server and reverse proxy
 
