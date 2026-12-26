@@ -61,3 +61,41 @@ jobs:
             dist/nae-linux-*
             dist/nae-${{ env.VERSION }}.tar.gz
             dist/SHA256SUMS
+
+      - name: Update Homebrew tap
+        if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          SHA256="$(grep "nae-${VERSION}.tar.gz" dist/SHA256SUMS | awk '{print $1}')"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/sameepkat/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cat > /tmp/homebrew-tap/Formula/nae.rb <<EOF
+          class Nae < Formula
+            desc "Dead-simple web server and reverse proxy"
+            homepage "https://github.com/sameepkat/nae"
+            url "https://github.com/sameepkat/nae/releases/download/v${VERSION}/nae-${VERSION}.tar.gz"
+            sha256 "${SHA256}"
+            license "MIT"
+
+            depends_on "nghttp2"
+            depends_on "openssl@3"
+
+            def install
+              system "make", "CC=#{ENV.cxx}",
+                             "CFLAGS=-Wall -Werror -std=c++20 -DNAE_VERSION=\\\\\"#{version}\\\\\" -I#{Formula["openssl@3"].opt_include} -I#{Formula["nghttp2"].opt_include}",
+                             "LDFLAGS=-L#{Formula["openssl@3"].opt_lib} -L#{Formula["nghttp2"].opt_lib} -lssl -lcrypto -lnghttp2"
+              system "make", "install", "PREFIX=#{prefix}"
+            end
+
+            test do
+              assert_match "nae #{version}", shell_output("#{bin}/nae -v")
+            end
+          end
+          EOF
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/nae.rb
+          git commit -m "nae ${VERSION}"
+          git push
